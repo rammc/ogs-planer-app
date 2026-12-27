@@ -1,4 +1,12 @@
-name: build
+name: Build
+
+# Validates every change to this repository: formatting, linting, unit tests
+# with coverage reporting and, finally, the Angular and Electron builds. On main,
+# the packages are then attached to the draft of the next release.
+#
+# Every `uses:` reference is pinned to an exact release tag so that an update is
+# always an explicit, reviewable change - Dependabot keeps those pins current
+# (see .github/dependabot.yml).
 
 on:
   push:
@@ -7,35 +15,156 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Least-privilege token: this workflow only reads the repository. The release job
+# is the only exception.
+permissions:
+  contents: read
+
 jobs:
   build:
+    # Keep this job name in sync with the required status check of the `main`
+    # ruleset - the check context is the job name, not the workflow name.
     name: Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@main
+        uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # disabling shallow clones improves the relevancy of the Sonar analysis
+          persist-credentials: false # the GITHUB_TOKEN is not needed after the checkout - don't leave it in .git/config
+
+      # Resolves the Node.js version from engines.node in package.json, so the
+      # pipeline and the local development setup can never drift apart.
       - name: Select Node Version
-        uses: svierk/get-node-version@main
+        uses: svierk/get-node-version@v1.6.0
+
+      # `npm ci` installs exactly what package-lock.json pins and fails on a
+      # drifted lock file; `--ignore-scripts` keeps install scripts of the
+      # dependency tree from executing on the runner.
       - name: Install Dependencies
-        run: npm install --ignore-scripts
+        run: npm ci --ignore-scripts
+
       - name: Check Prettier
         run: npm run prettier
+
       - name: Check ESLint
         run: npm run lint
+
       - name: Unit Tests
         run: npm run test:ci
+
+      - name: Database Tests
+        run: npm run test:db:ci
+
+      # Pull requests from forks have no access to secrets, so the two upload
+      # steps below are skipped there. The rest still runs, which keeps the
+      # required "Build" check passable for external contributions.
+      #
+      # SONAR_TOKEN is the only credential this scan needs: pull request
+      # decoration is handled by the SonarQube Cloud GitHub App, not by a token
+      # passed in here.
       - name: SonarCloud Scan
-        uses: SonarSource/sonarqube-scan-action@master
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: SonarSource/sonarqube-scan-action@v9.0.0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
       - name: Codecov Coverage Upload
-        uses: codecov/codecov-action@main
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: codecov/codecov-action@v7.1.1
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
       - name: Angular Build
         run: npm run build
+
+  # Electron Forge only runs the makers that match the *host* platform, so a
+  # single Linux runner can never tell us whether the Windows or macOS build
+  # still works. Package on each target OS instead - this is also the only place
+  # where the native better-sqlite3 module is packaged per platform.
+  #
+  # These job names are not required status checks by default. Add them to the
+  # `main` ruleset alongside `Build`, otherwise an auto-merged Dependabot PR can
+  # break packaging without anything going red.
+  package:
+    name: Package (${{ matrix.os }})
+    needs: build
+    # The rpm maker (electron-installer-redhat 4.0.0) does not support the
+    # build directory layout of rpm 4.20 and later, which ubuntu-latest ships
+    # since its move to Ubuntu 26.04: rpmbuild fails in %install. Linux
+    # packages are therefore built on Ubuntu 24.04 until the maker supports
+    # it. The matrix value stays ubuntu-latest, so the required check keeps
+    # its name.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Node Version
+        uses: svierk/get-node-version@v1.6.0
+
+      # Install scripts stay off for the dependency tree. better-sqlite3 does
+      # not need any: it contains a prebuilt binary for every target platform.
+      - name: Install Dependencies
+        run: npm ci --ignore-scripts
+
+      # electron-winstaller ships one 7-Zip binary per architecture and copies
+      # the matching one to vendor/7z.exe in its install script - which
+      # `--ignore-scripts` skips. Squirrel shells out to exactly that path when
+      # it builds the release package and otherwise dies with "The system cannot
+      # find the file specified". Run only this one script, so install scripts
+      # stay off for the rest of the dependency tree.
+      - name: Prepare Squirrel Toolchain
+        if: runner.os == 'Windows'
+        working-directory: node_modules/electron-winstaller
+        run: node ./script/select-7z-arch.js
+
       - name: Electron Build
         run: npm run make
+
+      # No single machine can build all packages, so keep what was built here for
+      # the release job. Pull requests only need to know that packaging works.
+      - name: Keep Packages
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: packages-${{ matrix.os }}
+          path: out/make/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Fills the draft release of the version in package.json. Publishing it stays a
+  # manual step, and a published release is never changed.
+  release:
+    name: Draft Release
+    needs: package
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the draft and to attach the packages
+    # One at a time, so that two builds never mix their packages in one draft.
+    concurrency:
+      group: draft-release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get Packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: packages-*
+          path: packages
+
+      - name: Update Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: ./build/draft-release.sh packages "$GITHUB_SHA"

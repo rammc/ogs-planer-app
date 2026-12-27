@@ -1,13 +1,18 @@
-import { DebugElement } from '@angular/core';
+import type { Mock } from 'vitest';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { MatIconModule } from '@angular/material/icon';
 import { EventTypes } from 'src/app/models/event-types';
 import { ToastComponent } from './toast.component';
 
+const DELAY = 5000;
+const FADE = 100;
+
 describe('ToastComponent', () => {
   let component: ToastComponent;
-  let debugElement: DebugElement;
   let fixture: ComponentFixture<ToastComponent>;
+  let emit: Mock;
+  let dispose: Mock;
+  let onError: Mock;
 
   beforeEach(async () => {
     await TestBed.configureTestingModule({
@@ -16,42 +21,91 @@ describe('ToastComponent', () => {
   });
 
   beforeEach(() => {
+    vi.useFakeTimers();
+    onError = vi.fn();
+    window.addEventListener('error', onError);
     fixture = TestBed.createComponent(ToastComponent);
     component = fixture.componentInstance;
-    debugElement = fixture.debugElement;
   });
 
-  it('should create an error toast that does not disappear', () => {
-    // given
-    fixture.componentRef.setInput('type', EventTypes.Error);
-    fixture.componentRef.setInput('title', 'error');
-    fixture.componentRef.setInput('message', 'error');
-
-    // when
-    fixture.detectChanges();
-    spyOn(component.toast, 'dispose');
-
-    // then
-    expect(component).toBeTruthy();
-    expect(component.toast.dispose).not.toHaveBeenCalled();
+  afterEach(() => {
+    window.removeEventListener('error', onError);
+    vi.useRealTimers();
   });
 
-  it('should emit dispose event on close button click', () => {
+  const show = (type: EventTypes) => {
+    fixture.componentRef.setInput('type', type);
+    fixture.componentRef.setInput('title', type);
+    fixture.componentRef.setInput('message', type);
+    emit = vi.spyOn(component.disposeEvent, 'emit');
+    fixture.detectChanges();
+    dispose = vi.spyOn(component.toast, 'dispose');
+  };
+
+  const close = () => (fixture.nativeElement as HTMLElement).querySelector('button')!.click();
+
+  const expectClosedOnce = () => {
+    vi.advanceTimersByTime(FADE);
+
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  };
+
+  it('should keep an error toast until it is closed', () => {
     // given
-    fixture.componentRef.setInput('type', EventTypes.Info);
-    fixture.componentRef.setInput('title', 'infp');
-    fixture.componentRef.setInput('message', 'info');
-    spyOn(component.disposeEvent, 'emit');
-    const button = debugElement.nativeElement.querySelector('button');
+    show(EventTypes.Error);
 
     // when
-    fixture.detectChanges();
-    spyOn(component.toast, 'dispose');
-    button.click();
-    fixture.detectChanges();
+    vi.advanceTimersByTime(10 * DELAY);
 
     // then
-    expect(component.disposeEvent.emit).toHaveBeenCalledTimes(1);
-    expect(component.toast.dispose).toHaveBeenCalledTimes(1);
+    expect(emit).not.toHaveBeenCalled();
+
+    // when
+    close();
+
+    // then
+    expectClosedOnce();
+  });
+
+  it('should close other toasts after a while', () => {
+    // given
+    show(EventTypes.Success);
+
+    // when
+    vi.advanceTimersByTime(DELAY);
+
+    // then
+    expect(emit).not.toHaveBeenCalled();
+    expectClosedOnce();
+  });
+
+  it('should close while the toast fades in', () => {
+    // given
+    show(EventTypes.Info);
+
+    expect(component.toastEl.nativeElement.classList).toContain('showing');
+
+    // when
+    close();
+
+    // then
+    expectClosedOnce();
+  });
+
+  it('should close while the toast fades out', () => {
+    // given
+    show(EventTypes.Info);
+    vi.advanceTimersByTime(FADE);
+    component.toast.hide();
+
+    expect(component.toastEl.nativeElement.classList).toContain('showing');
+
+    // when
+    close();
+
+    // then
+    expectClosedOnce();
   });
 });
